@@ -1,4 +1,4 @@
-> **Edgegap sample:** this is a fork of Unity's [Megacity Metro](https://github.com/Unity-Technologies/megacity-metro). It runs its dedicated server on Edgegap, with direct connect from desktop clients. See [EDGEGAP.md](EDGEGAP.md).
+> **Edgegap sample:** this is a fork of Unity's [Megacity Metro](https://github.com/Unity-Technologies/megacity-metro). It runs its dedicated server on Edgegap, with direct connect from desktop clients. See [EDGEGAP.md](EDGEGAP.md), including **Set up with the API** (`scripts/edgegap-setup.ps1` / `.sh`: registry, app version and matchmaker from one token).
 
 ![Add Edgegap dedicated game servers to Unity's Megacity Metro mobile multiplayer sample built with Netcode for Entities.](Documentation/Images/card.jpg)
 

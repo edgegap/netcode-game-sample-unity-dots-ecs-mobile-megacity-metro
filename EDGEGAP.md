@@ -20,7 +20,8 @@ The game's netcode is unchanged. The Edgegap pieces are a few new files, plus sm
 | `Assets/Scripts/Gameplay/Mix/Multiplayer/Edgegap/EdgegapMatchmakerClient.cs` | Client: queues a solo ticket and returns the server's IP and port |
 | `Assets/Scripts/Gameplay/Mix/Multiplayer/Edgegap/EdgegapBackfillSystem.cs` | Server world, matchmaker deployments only: keeps backfills open while seats are free |
 | `Assets/Scripts/Gameplay/Mix/Multiplayer/Edgegap/EdgegapTicketRpc.cs` | Client sends its matchmaker ticket ID after connecting, so the server can track seats |
-| `matchmaker-config.json` | Matchmaker configuration to upload in the dashboard |
+| `matchmaker-config.json` | Matchmaker configuration, created by the setup script through the API |
+| `scripts/edgegap-setup.ps1`, `scripts/edgegap-setup.sh` | Registry push with short-lived credentials, app version, matchmaker and its URL + token, all through the Edgegap API |
 
 The matchmaker client and server backfill use the [Edgegap Unity SDK](https://github.com/edgegap/edgegap-unity-sdk) (`com.edgegap.unity-sdk` 3.5.5, in `Packages/manifest.json`).
 
@@ -55,20 +56,45 @@ In the plugin window:
 
 The server needs `-port 7979`: without it Megacity binds to `127.0.0.1`, which nothing outside the container can reach. The plugin's Dockerfile passes `$UNITY_COMMANDLINE_ARGS` to the server, so the port goes in that variable, here and on the app version.
 
-## 3. Upload and create the app version
+## 3. Upload and create the app version (Edgegap API)
 
-**Upload to Edgegap**: **Application Name** (for example `megacity-metro`), then **Upload image and Create app version**. The plugin pushes the image to your Edgegap registry and opens the dashboard's version form with the image and tag filled in. On it:
+`scripts/edgegap-setup.ps1` (Windows) or `scripts/edgegap-setup.sh` (needs `jq`) pushes the image from step 2 and creates the app version through the Edgegap API:
 
-- Port: replace the form's default port with name `gameport`, port `7979`, protocol **UDP**.
-- Environment variable: `UNITY_COMMANDLINE_ARGS` = `-port 7979`.
-- 1 vCPU / 2 GB (tested). An idle server used about 18% CPU and 323 MB.
-- Registry credentials: if the form asks for them, use the username and token from the dashboard's **Container Registry** page, or deployments fail to pull the image.
+```powershell
+$env:EDGEGAP_API_TOKEN = "token <your API token>"   # dashboard: User Settings > Tokens
+./scripts/edgegap-setup.ps1 -Image megacity-metro:<tag the plugin printed> -Only registry
+```
 
-For later builds, **Rebuild from Source** builds, containerizes and pushes in one click, then opens the version form again.
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"
+./scripts/edgegap-setup.sh --image megacity-metro:<tag> --only registry
+```
+
+It creates your registry project (`POST /v3/container-registry`, idempotent), issues short-lived credentials, runs `docker login` + `docker push`, deletes the credentials, then creates the app `megacity-metro` and a version named after the UTC time (`YYYYMMDD-HHMM`, or `-Tag`) with:
+
+- port `gameport` `7979` **UDP**,
+- environment variable `UNITY_COMMANDLINE_ARGS` = `-port 7979`,
+- 1 vCPU / 2 GB (tested; an idle server used about 18% CPU and 323 MB).
+
+The same calls with curl, after `docker build` and with `$AUTH` set to your `token ...` value:
+
+```bash
+REG=$(curl -s -X POST https://api.edgegap.com/v3/container-registry -H "authorization: $AUTH")      # registry_host, project
+CRED=$(curl -s -X POST https://api.edgegap.com/v3/container-registry/short-lived-credentials -H "authorization: $AUTH" -H 'content-type: application/json' -d '{"label":"megacity"}')   # id, username, secret
+echo "$CRED" | jq -r .secret | docker login registry.edgegap.com --username "$(echo "$CRED" | jq -r .username)" --password-stdin
+docker tag megacity-metro:<tag> registry.edgegap.com/<project>/megacity-metro:<tag> && docker push registry.edgegap.com/<project>/megacity-metro:<tag>
+curl -s -X DELETE "https://api.edgegap.com/v3/container-registry/short-lived-credentials/$(echo "$CRED" | jq -r .id)" -H "authorization: $AUTH"
+curl -s -X POST https://api.edgegap.com/v1/app -H "authorization: $AUTH" -H 'content-type: application/json' -d '{"name":"megacity-metro","is_active":true,"image":"<base64 icon>"}'
+curl -s -X POST https://api.edgegap.com/v1/app/megacity-metro/version -H "authorization: $AUTH" -H 'content-type: application/json' -d '{"name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap","docker_image":"<project>/megacity-metro","docker_tag":"<tag>","req_cpu":1024,"req_memory":2048,"req_video":0,"max_duration":60,"ports":[{"port":7979,"protocol":"UDP","to_check":true,"tls_upgrade":false,"name":"gameport"}],"envs":[{"key":"UNITY_COMMANDLINE_ARGS","value":"-port 7979","is_hidden":false}]}'
+```
+
+The plugin's **Upload to Edgegap** button and the dashboard's version form do the same from the Editor.
+
+For later builds, **Rebuild from Source** builds and containerizes in one click; run the script again with the new image.
 
 ## 4. Deploy and connect a desktop client
 
-Deploy the version with **Deploy to cloud** in the plugin, or from the dashboard. The server log shows `Running on Edgegap ... skipping UGS sessions`.
+Deploy the version with **Deploy to cloud** in the plugin, or with `POST /v2/deployments` (`app_name`, `version_name`, `ip_list`). The server log shows `Running on Edgegap ... skipping UGS sessions`.
 
 Start a desktop client with the deployment's host and **external** port (shown on the deployment page, it is not 7979):
 
@@ -80,14 +106,35 @@ or set `EDGEGAP_CONNECT=<host>:<external port>` before launching it. The host ca
 
 The server logs `[Edgegap] Connected players: 1` when the client joins.
 
-## 5. Create the matchmaker
+## 5. Create the matchmaker (Edgegap API)
 
-1. Set `application.version` in `matchmaker-config.json` to your app version. Profile `metro`: one team of 2 to 150 players. Two players searching together get one server as soon as they are matched, and a lone player gets one after about 20 s (tickets expire after 30 s). That suits testing; raise the minimum for real matches.
-2. In the dashboard, open **Matchmaker → Create Matchmaker**, upload `matchmaker-config.json`, then click **Create and Start**.
-3. When it shows ONLINE, copy the **API URL** and **Auth Token** into `Assets/Resources/EdgegapMatchmakerSettings.asset`. The auth token belongs to the matchmaker and grants no access to your Edgegap account, so it is safe to ship in clients.
-4. Rebuild the server and the clients. Both read this asset: the client to find matches, the server to create backfills.
+`matchmaker-config.json` holds profile `metro`: one team of 2 to 150 players. Two players searching together get one server as soon as they are matched, and a lone player gets one after about 20 s (tickets expire after 30 s). That suits testing; raise the minimum for real matches.
 
-`-edgegapMatchmakerUrl`, `-edgegapMatchmakerToken` and `-edgegapMatchmakerProfile` (or `EDGEGAP_MM_URL`, `EDGEGAP_MM_TOKEN`, `EDGEGAP_MM_PROFILE`) override the asset at launch. On the free tier, the matchmaker shuts down 3 hours after each start; restart it from the dashboard. Its URL and token stay the same.
+The setup script creates a free matchmaker from that file (`POST /v3/managed-services/matchmaking/instances`, `tier: free`), points its profile at your app version, starts it, reads its URL and token (`GET .../{id}/access`), and sets them as `EDGEGAP_MM_URL`, `EDGEGAP_MM_TOKEN` and `EDGEGAP_MM_PROFILE` on the app version so the server can open backfills. Run it after step 3 with the version you pushed:
+
+```powershell
+./scripts/edgegap-setup.ps1 -Only matchmaker -Tag <version>
+```
+
+```bash
+./scripts/edgegap-setup.sh --only matchmaker --tag <version>
+```
+
+(Without `-Only`, one run does steps 3 and 5 together.) It prints the matchmaker URL and token, and writes them nowhere. The script reuses an instance with the same name (`-Name`); `-Delete` stops and deletes it.
+
+The curl calls behind it:
+
+```bash
+jq 'del(.version)|.profiles.metro.application.version="<version>"' matchmaker-config.json > /tmp/config.json
+curl -s -X POST https://api.edgegap.com/v3/managed-services/matchmaking/instances -H "authorization: $AUTH" -H 'content-type: application/json' \
+  -d "$(jq -n --slurpfile c /tmp/config.json '{name:"megacity-metro",config:$c[0],tier:"free",location:null,service_version:"3.3.3"}')"   # returns the instance id
+curl -s -X POST  https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/start  -H "authorization: $AUTH"
+curl -s          https://api.edgegap.com/v3/managed-services/matchmaking/instances/<id>/access -H "authorization: $AUTH"   # url + token
+```
+
+Give the clients the URL and token: put them in `Assets/Resources/EdgegapMatchmakerSettings.asset` before building, or pass them at launch. The auth token belongs to the matchmaker and grants no access to your Edgegap account, so it is safe to ship in clients. (The dashboard's **Matchmaker → Create Matchmaker** does the same with `matchmaker-config.json` uploaded by hand.)
+
+`-edgegapMatchmakerUrl`, `-edgegapMatchmakerToken` and `-edgegapMatchmakerProfile` (or `EDGEGAP_MM_URL`, `EDGEGAP_MM_TOKEN`, `EDGEGAP_MM_PROFILE`) override the asset at launch. On the free tier, the matchmaker shuts down 3 hours after each start; run the script again (or `POST .../{id}/start`) to start it again. Its URL and token stay the same.
 
 Click **Find Match** in a client. Batch-mode clients (`-batchmode -nographics`) matchmake on their own. The status goes `Searching...`, `Match found, starting server...`, then the client connects.
 
@@ -116,10 +163,10 @@ The emulator can stand in for a phone on a PC with a dedicated GPU. Use an x86_6
 
 ## Test it yourself
 
-1. Make sure the matchmaker shows ONLINE in the dashboard (free tier: restart it if it stopped).
+1. Make sure the matchmaker is running (`GET /v3/managed-services/matchmaking/instances/<id>`; free tier: run the setup script again if it stopped).
 2. Start a Windows client and click **Multiplayer**, then **Find Match**. A lone player gets a server after about 20 s; the first deployment needs about a minute more to load before the client connects.
 3. On an Android phone (or the [emulator](#run-it-in-the-android-emulator)), install the APK, open it and click **Multiplayer → Find Match**. While the first match is running, the phone joins the same server through backfill.
-4. In the dashboard, the deployment is tagged with the ticket IDs. Its log shows `[Edgegap] Connected players: N` and `Matched player connected` for each player.
+4. The deployment (dashboard, or `GET /v1/deployments`) is tagged with the ticket IDs. Its log shows `[Edgegap] Connected players: N` and `Matched player connected` for each player.
 5. Quit every client. The deployment stops itself about 60 s after the last player leaves.
 
 ## Backfill (join in progress)
